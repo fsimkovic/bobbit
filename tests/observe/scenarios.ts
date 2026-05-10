@@ -4,6 +4,9 @@
  * screenshots automatically — scenarios just call `act(name, fn)`.
  */
 import type { Page } from "@playwright/test";
+import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import type { Observer } from "./observer.ts";
 
 export type ActFn = (name: string, fn: () => Promise<void>) => Promise<void>;
@@ -14,6 +17,14 @@ export interface ScenarioCtx {
 	act: ActFn;
 	gatewayUrl: string;
 	token: string;
+	/** Absolute path to the scratch project root (the gateway's `--cwd`).
+	 *  Scenarios that need real source code to analyse populate this dir
+	 *  before sending prompts. Set by `run.ts` when the gateway is spawned. */
+	projectDir?: string;
+	/** Absolute path to the bobbit checkout the harness runs from
+	 *  (`PROJECT_ROOT` in `run.ts`). Scenarios pull source slices from here
+	 *  to seed the scratch project. */
+	sourceRoot?: string;
 }
 
 export interface Scenario {
@@ -155,9 +166,100 @@ const toolErrorRetry: Scenario = {
 	},
 };
 
+/**
+ * Seed the scratch project with a substantial slice of real source so the
+ * delegate-storm scenario has something meaningful to analyse. Copies
+ * `<sourceRoot>/src/server/agent/` plus key design docs into the scratch
+ * dir, then commits.
+ *
+ * No-op if `sourceRoot` is undefined (--no-spawn mode against an existing
+ * gateway whose project already has source).
+ */
+function seedScratchProjectWithSource(projectDir: string, sourceRoot: string): void {
+	const srcSrc = join(sourceRoot, "src", "server", "agent");
+	const srcDocs = join(sourceRoot, "docs", "design");
+	const dstSrc = join(projectDir, "src", "server", "agent");
+	const dstDocs = join(projectDir, "docs", "design");
+	if (!existsSync(srcSrc)) return;
+	mkdirSync(join(projectDir, "src", "server"), { recursive: true });
+	cpSync(srcSrc, dstSrc, { recursive: true });
+	if (existsSync(srcDocs)) {
+		mkdirSync(join(projectDir, "docs"), { recursive: true });
+		cpSync(srcDocs, dstDocs, { recursive: true });
+	}
+	try {
+		execFileSync("git", ["add", "."], { cwd: projectDir, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "seed: delegate-storm source slice"], {
+			cwd: projectDir,
+			stdio: "ignore",
+		});
+	} catch {
+		/* best-effort — commit is just for clean git status, not required */
+	}
+}
+
+/**
+ * Delegate-storm: provoke the streaming-bug pattern the user observed in
+ * production by fanning out many parallel delegate analyses across a real
+ * source tree. Each delegate runs Opus + extended thinking + many tool
+ * calls (read, ls, grep). The parent session then waits for all delegates
+ * and summarises — the summary turn is the highest-probability moment
+ * for an Anthropic stream to cut before `message_stop`.
+ *
+ * The new `detectEmptyAssistantTurns` detector (in `detectors.ts`) walks
+ * every session's API snapshot per tick — not just the parent the browser
+ * is on — so a bug surfacing in any delegate is caught.
+ */
+const delegateStorm: Scenario = {
+	name: "delegate-storm",
+	description:
+		"Fan out 6 parallel delegate analyses of real source files. " +
+		"High streaming pressure to provoke pi-coding-agent <0.71.0 " +
+		"empty-content-turn bug (#3936).",
+	async run({ page, act, gatewayUrl, token, projectDir, sourceRoot }) {
+		if (projectDir && sourceRoot) {
+			await act("seed-source", async () => {
+				seedScratchProjectWithSource(projectDir, sourceRoot);
+			});
+		}
+		await act("open-app", () => openApp(page, gatewayUrl, token));
+		await act("new-session", () => newSession(page));
+		const targets = [
+			"src/server/agent/session-manager.ts",
+			"src/server/agent/stream-watchdog.ts",
+			"src/server/agent/tool-retry-harness.ts",
+			"src/server/agent/verification-harness.ts",
+			"src/server/agent/team-manager.ts",
+			"src/server/agent/event-buffer.ts",
+		];
+		const targetsList = targets.map((t) => `  - ${t}`).join("\n");
+		const prompt =
+			"You are coordinating a code-base review. Use the `delegate` tool to " +
+			`spawn ${targets.length} delegate analyses IN PARALLEL (single tool batch \u2014 ` +
+			"do NOT wait for one to finish before starting the next). Each delegate " +
+			"reads ONE of the following files end-to-end and produces a 200-word " +
+			"summary covering: purpose, key invariants, suspected fragile points, " +
+			"interactions with other modules.\n\n" +
+			targetsList +
+			"\n\n" +
+			"After every delegate has returned its summary, write a final " +
+			"consolidated review (300\u2013500 words) that identifies the THREE highest-risk " +
+			"interactions across these modules and what would be required to make them " +
+			"safer. Be thorough \u2014 quality matters.";
+		await act("send-storm", () => sendPrompt(page, prompt));
+		// Allow up to 10 minutes for the parallel storm + final summary. The
+		// observe loop ticks every second throughout, capturing every session's
+		// status via the cross-session API poller.
+		await act("wait-storm-idle", async () => {
+			await waitForIdle(page, 600_000);
+		});
+	},
+};
+
 export const SCENARIOS: Record<string, Scenario> = {
 	basic,
 	"rapid-fire": rapidFire,
 	interrupt,
 	"tool-error-retry": toolErrorRetry,
+	"delegate-storm": delegateStorm,
 };

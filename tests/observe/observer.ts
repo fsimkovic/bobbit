@@ -12,13 +12,26 @@
 import { writeFile, mkdir } from "node:fs/promises";
 import { join, relative } from "node:path";
 import type { Page } from "@playwright/test";
-import type { Timeline, TickRecord, RunMeta, DomMessageRef, SessionState } from "./types.ts";
+import type {
+	Timeline,
+	TickRecord,
+	RunMeta,
+	DomMessageRef,
+	SessionState,
+	ApiSessionSnapshot,
+} from "./types.ts";
 
 interface ObserverOpts {
 	page: Page;
 	outDir: string;
 	tickMs: number;
 	meta: RunMeta;
+	/** Optional gateway URL + token. When set, the observer polls
+	 *  `/api/sessions` every tick and captures status/error metadata for
+	 *  every session in the gateway — not just the one the browser is on.
+	 *  Required for delegate-storm scenarios. */
+	gatewayUrl?: string;
+	token?: string;
 }
 
 export class Observer {
@@ -29,6 +42,8 @@ export class Observer {
 	private timer: NodeJS.Timeout | null = null;
 	private capturing = false;
 	private seq = 0;
+	private gatewayUrl?: string;
+	private token?: string;
 	timeline: Timeline;
 
 	constructor(opts: ObserverOpts) {
@@ -36,6 +51,8 @@ export class Observer {
 		this.outDir = opts.outDir;
 		this.tickMs = opts.tickMs;
 		this.startWall = Date.now();
+		this.gatewayUrl = opts.gatewayUrl;
+		this.token = opts.token;
 		this.timeline = { meta: opts.meta, ticks: [], findings: [] };
 	}
 
@@ -43,6 +60,100 @@ export class Observer {
 		await mkdir(join(this.outDir, "screens"), { recursive: true });
 		await mkdir(join(this.outDir, "state"), { recursive: true });
 		await mkdir(join(this.outDir, "dom"), { recursive: true });
+		await mkdir(join(this.outDir, "api"), { recursive: true });
+	}
+
+	/** Poll the gateway for every session's status + error metadata.
+	 *  Best-effort: returns undefined on any failure so a flaky API call
+	 *  doesn't kill the observer loop. */
+	private async pollApiSessions(): Promise<ApiSessionSnapshot[] | undefined> {
+		if (!this.gatewayUrl || !this.token) return undefined;
+		try {
+			const headers = { Authorization: `Bearer ${this.token}` };
+			const listRes = await fetch(`${this.gatewayUrl}/api/sessions`, { headers });
+			if (!listRes.ok) return undefined;
+			const body = (await listRes.json()) as { sessions?: Array<{ id: string }> };
+			const ids = (body.sessions ?? []).map((s) => s.id).slice(0, 60);
+			const out: ApiSessionSnapshot[] = [];
+			// Fetch detail per session in parallel. The body of each /api/sessions/:id
+			// already includes lastTurnErrored, consecutiveErrorTurns, etc.
+			const details = await Promise.all(
+				ids.map((id) =>
+					fetch(`${this.gatewayUrl}/api/sessions/${id}`, { headers })
+						.then((r) => (r.ok ? (r.json() as Promise<any>) : null))
+						.catch(() => null),
+				),
+			);
+			// Also fetch the in-flight tail (last 1 message) for each session so we
+			// can spot empty-content terminal turns even when the browser is
+			// pointed elsewhere.
+			const tails = await Promise.all(
+				ids.map((id) =>
+					fetch(
+						`${this.gatewayUrl}/api/sessions/${id}/transcript?offset=-1&verbose=true`,
+						{ headers },
+					)
+						.then((r) => (r.ok ? (r.json() as Promise<any>) : null))
+						.catch(() => null),
+				),
+			);
+			for (let i = 0; i < ids.length; i++) {
+				const d = details[i];
+				if (!d) continue;
+				const tail = tails[i];
+				let lastAssistantSig: string | undefined;
+				let lastAssistantEmpty: boolean | undefined;
+				const tailMsgs: any[] = Array.isArray(tail?.messages) ? tail.messages : [];
+				const lastAsst = [...tailMsgs].reverse().find((m) => m?.role === "assistant");
+				if (lastAsst) {
+					const content = lastAsst.content;
+					if (Array.isArray(content)) {
+						let hasMeaningful = false;
+						let textChars = 0;
+						for (const block of content) {
+							if (!block || typeof block !== "object") continue;
+							const t = (block as any).type;
+							if (t === "text" && typeof (block as any).text === "string") {
+								textChars += (block as any).text.length;
+								if (textChars > 0) hasMeaningful = true;
+							} else if (t === "tool_use" || t === "toolCall") {
+								hasMeaningful = true;
+							} else if (t === "thinking") {
+								if (typeof (block as any).thinking === "string" && (block as any).thinking.length > 0) {
+									hasMeaningful = true;
+								}
+								// thinking with empty body — redacted-thinking signature on
+								// pi-coding-agent <0.71.0 stream-cut bug.
+							}
+						}
+						lastAssistantEmpty = !hasMeaningful;
+						lastAssistantSig = `chars=${textChars} blocks=${content.length} empty=${lastAssistantEmpty}`;
+					} else if (typeof content === "string") {
+						lastAssistantEmpty = content.length === 0;
+						lastAssistantSig = `string len=${content.length}`;
+					}
+				}
+				out.push({
+					id: d.id,
+					title: d.title,
+					status: d.status,
+					role: d.role,
+					delegateOf: d.delegateOf ?? null,
+					goalId: d.goalId ?? null,
+					lastTurnErrored: d.lastTurnErrored,
+					consecutiveErrorTurns: d.consecutiveErrorTurns,
+					completedTurnCount: d.completedTurnCount,
+					lastTurnErrorMessage: d.lastTurnErrorMessage,
+					toolAutoRetries: d.toolAutoRetries,
+					lastActivity: d.lastActivity,
+					lastAssistantSig,
+					lastAssistantEmpty,
+				});
+			}
+			return out;
+		} catch {
+			return undefined;
+		}
 	}
 
 	start(): void {
@@ -78,6 +189,7 @@ export class Observer {
 		const stateRel = join("state", `${stem}.json`);
 		const domRel = join("dom", `${stem}.json`);
 
+		const apiRel = join("api", `${stem}.json`);
 		try {
 			// Screenshot first — captures the actual visual state at this instant.
 			await this.page
@@ -89,12 +201,16 @@ export class Observer {
 				})
 				.catch(() => undefined);
 
-			// Pull DOM transcript order + bobbitState in one round-trip.
-			const probe = await this.page.evaluate(() => probeBobbit()).catch((e) => ({
-				error: String(e),
-				dom: [] as DomMessageRef[],
-				session: null as SessionState | null,
-			}));
+			// Pull DOM transcript order + bobbitState in one round-trip, plus
+			// poll the gateway for cross-session metadata in parallel.
+			const [probe, apiSessions] = await Promise.all([
+				this.page.evaluate(() => probeBobbit()).catch((e) => ({
+					error: String(e),
+					dom: [] as DomMessageRef[],
+					session: null as SessionState | null,
+				})),
+				this.pollApiSessions(),
+			]);
 
 			const tick: TickRecord = {
 				t,
@@ -106,12 +222,19 @@ export class Observer {
 				domSnapshot: domRel,
 				session: probe.session ?? undefined,
 				dom: probe.dom ?? [],
+				apiSessions,
 				notes: (probe as any).error ? [`probe error: ${(probe as any).error}`] : undefined,
 			};
 
 			this.timeline.ticks.push(tick);
 			await writeFile(join(this.outDir, stateRel), JSON.stringify(probe.session ?? null, null, 2));
 			await writeFile(join(this.outDir, domRel), JSON.stringify(probe.dom ?? [], null, 2));
+			if (apiSessions !== undefined) {
+				await writeFile(
+					join(this.outDir, apiRel),
+					JSON.stringify(apiSessions, null, 2),
+				);
+			}
 			// Always re-write the timeline so a crash leaves the latest version.
 			await writeFile(
 				join(this.outDir, "timeline.json"),

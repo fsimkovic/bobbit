@@ -161,6 +161,54 @@ export function detectVisibleToolErrors(
 	}
 }
 
+/**
+ * Walk per-tick API snapshots looking for sessions that produce an
+ * empty-content terminal assistant turn while the gateway claims the
+ * turn ended successfully (`lastTurnErrored: false`). This is the exact
+ * signature of the Anthropic-stream-cuts-before-`message_stop` bug fixed
+ * upstream in pi-coding-agent v0.71.0 (#3936). When we are pinned at
+ * 0.67.5 the agent reports a clean turn-end and the user sees a blank
+ * assistant bubble.
+ *
+ * Flags each `(sessionId, completedTurnCount)` pair at most once.
+ */
+export function detectEmptyAssistantTurns(timeline: Timeline): void {
+	const flagged = new Set<string>();
+	for (let i = 0; i < timeline.ticks.length; i++) {
+		const t = timeline.ticks[i];
+		const api = t.apiSessions ?? [];
+		for (const s of api) {
+			if (!s.lastAssistantEmpty) continue;
+			// Active streams transiently look empty mid-turn; only count terminal
+			// turns. status==idle or status==error/terminated indicate the turn
+			// is over.
+			if (s.status !== "idle" && s.status !== "archived" && s.status !== "error" && s.status !== "terminated") continue;
+			if (s.lastTurnErrored === true) continue; // properly surfaced — not the silent variety
+			const key = `${s.id}|${s.completedTurnCount ?? -1}`;
+			if (flagged.has(key)) continue;
+			flagged.add(key);
+			timeline.findings.push({
+				kind: "empty-assistant-turn",
+				atMs: t.t,
+				tickIndex: i,
+				detail:
+					`session ${s.id.slice(0, 8)} (${s.role ?? "?"}) ended turn #${s.completedTurnCount ?? "?"} with empty content ` +
+					`but lastTurnErrored=${s.lastTurnErrored ?? false}. ` +
+					`Signature of stream-cut-before-message_stop (fixed upstream in pi-coding-agent v0.71.0).`,
+				evidence: {
+					sessionId: s.id,
+					role: s.role,
+					delegateOf: s.delegateOf,
+					title: s.title,
+					status: s.status,
+					completedTurnCount: s.completedTurnCount,
+					lastAssistantSig: s.lastAssistantSig,
+				},
+			});
+		}
+	}
+}
+
 function hasLaterSuccessForTool(
 	ticks: TickRecord[],
 	startIdx: number,

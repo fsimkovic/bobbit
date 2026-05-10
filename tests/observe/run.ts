@@ -21,7 +21,12 @@ import { fileURLToPath } from "node:url";
 
 import { Observer, PROBE_SOURCE } from "./observer.ts";
 import { SCENARIOS } from "./scenarios.ts";
-import { detectHangs, detectOutOfOrder, detectVisibleToolErrors } from "./detectors.ts";
+import {
+	detectHangs,
+	detectOutOfOrder,
+	detectVisibleToolErrors,
+	detectEmptyAssistantTurns,
+} from "./detectors.ts";
 import { writeReport } from "./report.ts";
 import type { RunMeta } from "./types.ts";
 
@@ -69,7 +74,7 @@ interface GW {
 	token: string;
 }
 
-async function spawnGateway(): Promise<GW> {
+async function spawnGateway(outDir: string): Promise<GW> {
 	const cli = join(PROJECT_ROOT, "dist", "server", "cli.js");
 	if (!existsSync(cli)) {
 		throw new Error(`${cli} not found — run \`npm run build\` first.`);
@@ -96,7 +101,19 @@ async function spawnGateway(): Promise<GW> {
 			stdio: ["ignore", "pipe", "pipe"],
 		},
 	);
-	proc.stderr!.on("data", (b) => process.stderr.write(`[gw] ${b}`));
+	// Tee gateway stderr to the run dir so post-mortem can correlate ticks with
+	// server-side events (status transitions, watchdog firings, retries, etc.).
+	const gwLogPath = join(outDir, "gateway.log");
+	const { openSync, writeSync } = await import("node:fs");
+	const gwLogFd = openSync(gwLogPath, "a");
+	const tee = (prefix: string) => (b: Buffer) => {
+		try {
+			writeSync(gwLogFd, Buffer.concat([Buffer.from(`[${new Date().toISOString()}] `), b]));
+		} catch {}
+		process.stderr.write(`${prefix} ${b}`);
+	};
+	proc.stderr!.on("data", tee("[gw]"));
+	proc.stdout!.on("data", tee("[gw-out]"));
 
 	const deadline = Date.now() + 120_000;
 	while (Date.now() < deadline) {
@@ -169,12 +186,12 @@ async function main(): Promise<void> {
 		process.exit(2);
 	}
 
-	const gw = args.spawn ? await spawnGateway() : attachGateway();
-	console.log(`[observe] gateway=${gw.url} (${args.spawn ? "spawned" : "attached"})`);
-
 	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 	const outDir = join(PROJECT_ROOT, "tests", "observe", "runs", `${stamp}-${scenario.name}`);
 	mkdirSync(outDir, { recursive: true });
+
+	const gw = args.spawn ? await spawnGateway(outDir) : attachGateway();
+	console.log(`[observe] gateway=${gw.url} (${args.spawn ? "spawned" : "attached"})`);
 
 	const meta: RunMeta = {
 		startedAt: new Date().toISOString(),
@@ -188,7 +205,14 @@ async function main(): Promise<void> {
 	await ctx.addInitScript({ content: PROBE_SOURCE });
 	const page: Page = await ctx.newPage();
 
-	const observer = new Observer({ page, outDir, tickMs: args.tickMs, meta });
+	const observer = new Observer({
+		page,
+		outDir,
+		tickMs: args.tickMs,
+		meta,
+		gatewayUrl: gw.url,
+		token: gw.token,
+	});
 	await observer.init();
 
 	const act = async (name: string, fn: () => Promise<void>): Promise<void> => {
@@ -212,7 +236,15 @@ async function main(): Promise<void> {
 	observer.start();
 	let exitReason = "ok";
 	try {
-		await scenario.run({ page, observer, act, gatewayUrl: gw.url, token: gw.token });
+		await scenario.run({
+			page,
+			observer,
+			act,
+			gatewayUrl: gw.url,
+			token: gw.token,
+			projectDir: gw.dir || undefined,
+			sourceRoot: PROJECT_ROOT,
+		});
 	} catch (e) {
 		exitReason = `error: ${(e as Error).message}`;
 		console.error(`[observe] scenario failed: ${exitReason}`);
@@ -227,6 +259,23 @@ async function main(): Promise<void> {
 		detectHangs(observer.timeline, args.hangMs);
 		detectOutOfOrder(observer.timeline);
 		detectVisibleToolErrors(observer.timeline);
+		detectEmptyAssistantTurns(observer.timeline);
+
+		// Copy the gateway's agent JSONL session files into the run dir so
+		// post-mortem can read every turn's actual content blocks. Best-effort:
+		// the directory may not exist yet on a very short scenario, and we
+		// only do this in --spawn mode (--no-spawn would clone production state).
+		if (gw.dir) {
+			try {
+				const { cpSync } = await import("node:fs");
+				const src = join(gw.dir, ".bobbit", "state", "sessions");
+				if (existsSync(src)) {
+					cpSync(src, join(outDir, "agent-sessions"), { recursive: true });
+				}
+			} catch (e) {
+				console.warn(`[observe] failed to copy agent sessions: ${(e as Error).message}`);
+			}
+		}
 
 		writeFileSync(
 			join(outDir, "timeline.json"),
