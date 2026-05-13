@@ -16,6 +16,8 @@ import { SearchService } from "../search/search-service.js";
 import { CostTracker } from "./cost-tracker.js";
 import { GoalManager } from "./goal-manager.js";
 import { SecretsStore } from "./secrets-store.js";
+import { KbOutbox } from "./kb-outbox.js";
+import { KbCapture } from "./kb-capture.js";
 
 /**
  * A container holding a complete set of stores scoped to one project.
@@ -45,6 +47,8 @@ export class ProjectContext {
   readonly costTracker: CostTracker;
   readonly goalManager: GoalManager;
   readonly secretsStore: SecretsStore;
+  readonly kbOutbox: KbOutbox;
+  readonly kbCapture: KbCapture;
 
   // Config stores
   readonly roleStore: RoleStore;
@@ -71,6 +75,12 @@ export class ProjectContext {
     this.costTracker = new CostTracker(this.stateDir);
     this.goalManager = new GoalManager(this.goalStore);
     this.secretsStore = new SecretsStore(this.stateDir);
+    this.kbOutbox = new KbOutbox(this.stateDir);
+    this.kbCapture = new KbCapture({
+      goalStore: this.goalStore,
+      sessionStore: this.sessionStore,
+      outbox: this.kbOutbox,
+    });
 
     // Instantiate config stores with project-scoped config directory.
     // ProjectConfigStore must come before WorkflowStore — the inline
@@ -99,6 +109,12 @@ export class ProjectContext {
       const goalTitle = session.goalId ? this.goalStore.get(session.goalId)?.title : undefined;
       this.searchIndex.indexSession(session, goalTitle, this.project.id);
     };
+    // KB capture: fire-and-forget on goal completion + drain any pending outbox
+    // entries from prior failed attempts.
+    this.goalStore.onGoalCompleted = (goal) => {
+      void this.kbCapture.enqueueAndProcess(goal.id);
+    };
+    void this.kbCapture.drainOutbox();
   }
 
   /** Close resources for clean shutdown. */

@@ -119,6 +119,13 @@ export class GoalStore {
 	/** Optional callback invoked after any goal mutation (put/update/archive). */
 	onIndexUpdate?: (goal: PersistedGoal) => void;
 
+	/**
+	 * Optional callback invoked when a goal's state transitions to "complete".
+	 * Fires exactly once per transition (subsequent updates that leave state at
+	 * "complete" do not re-fire). Used by KB capture.
+	 */
+	onGoalCompleted?: (goal: PersistedGoal) => void;
+
 	/** Bump generation without mutating goal data (e.g. when gate status changes). */
 	bumpGeneration(): void {
 		this.generation++;
@@ -173,9 +180,16 @@ export class GoalStore {
 		for (const [k, v] of Object.entries(updates)) {
 			if (v !== undefined) cleaned[k] = v;
 		}
+		const completedTransition = existing.state !== "complete" && cleaned.state === "complete";
 		Object.assign(existing, cleaned, { updatedAt: Date.now() });
 		this.save();
 		this.onIndexUpdate?.(existing);
+		if (completedTransition) {
+			try { this.onGoalCompleted?.(existing); } catch (err) {
+				// Listener errors must never break goal mutation.
+				console.error("[goal-store] onGoalCompleted listener threw:", err);
+			}
+		}
 		return true;
 	}
 

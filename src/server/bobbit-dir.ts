@@ -129,3 +129,52 @@ export function migrateFromLegacyPiDir(): void {
 export function globalAuthPath(): string {
   return path.join(globalAgentDir(), "auth.json");
 }
+
+/** Returns the global settings.json path. User-scoped preferences live here. */
+export function globalSettingsPath(): string {
+  return path.join(globalAgentDir(), "settings.json");
+}
+
+/**
+ * User-scoped knowledge-base configuration.
+ *
+ * Read from `~/.bobbit/agent/settings.json` under the `kb` key:
+ *   { "kb": { "path": "/Volumes/team/bobbit-kb", "enabled": true } }
+ *
+ * - `path`: a fileshare directory writable by the team. Required.
+ * - `enabled`: defaults to true when `path` is set; explicit `false` disables capture.
+ */
+export interface KbConfig {
+  path: string;
+  enabled: boolean;
+}
+
+function expandHome(p: string): string {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return os.homedir() + p.slice(1);
+  return p;
+}
+
+/**
+ * Load the KB config from the global settings file.
+ * Returns null when KB is not configured or the file is unreadable —
+ * callers should treat null as "feature disabled".
+ */
+export function getKbConfig(): KbConfig | null {
+  const settingsPath = globalSettingsPath();
+  if (!fs.existsSync(settingsPath)) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const kb = (raw as { kb?: unknown }).kb;
+  if (!kb || typeof kb !== "object") return null;
+  const p = (kb as { path?: unknown }).path;
+  if (typeof p !== "string" || p.trim().length === 0) return null;
+  const enabledRaw = (kb as { enabled?: unknown }).enabled;
+  const enabled = enabledRaw === undefined ? true : enabledRaw === true;
+  return { path: expandHome(p), enabled };
+}
